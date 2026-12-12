@@ -43,12 +43,14 @@ load_dotenv()
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_SOURCES_FILE = os.path.join(ROOT_DIR, "data_sources.json")
 
-# Konfigurasi PostgreSQL (sama dengan analytics_server)
+# Konfigurasi PostgreSQL (mendukung DATABASE_URL untuk cloud atau DB_HOST/DB_PORT lokal)
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 DB_HOST = os.getenv("DB_HOST", "127.0.0.1")
 DB_PORT = os.getenv("DB_PORT", "5433")
 DB_NAME = os.getenv("DB_NAME", "analytics_db")
 DB_USER = os.getenv("DB_USER", "postgres")
 DB_PASSWORD = os.getenv("DB_PASSWORD", "postgrespassword")
+DB_SSLMODE = os.getenv("DB_SSLMODE", "").strip()
 
 REFRESH_SECONDS = int(os.getenv("DATA_SOURCE_REFRESH_SECONDS", "300"))
 PG_ALLOWED_TABLES = [
@@ -157,14 +159,29 @@ def _clean_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return clean
 
 
-def get_pg_connection():
-    """Koneksi PostgreSQL read-only untuk jalur analitik."""
-    return psycopg2.connect(
-        host=DB_HOST, port=DB_PORT, dbname=DB_NAME,
-        user=DB_USER, password=DB_PASSWORD,
-        cursor_factory=RealDictCursor,
-        connect_timeout=5,
-    )
+def get_pg_connection(connect_timeout: int = 20, cursor_factory=RealDictCursor):
+    """Koneksi PostgreSQL (mendukung DATABASE_URL / DB_SSLMODE untuk cloud seperti Supabase)."""
+    if DATABASE_URL:
+        kwargs = {"connect_timeout": connect_timeout}
+        if cursor_factory is not None:
+            kwargs["cursor_factory"] = cursor_factory
+        if DB_SSLMODE and "sslmode=" not in DATABASE_URL:
+            kwargs["sslmode"] = DB_SSLMODE
+        return psycopg2.connect(DATABASE_URL, **kwargs)
+
+    sslmode = DB_SSLMODE or ("prefer" if DB_HOST in ("127.0.0.1", "localhost") else "require")
+    kwargs = {
+        "host": DB_HOST,
+        "port": DB_PORT,
+        "dbname": DB_NAME,
+        "user": DB_USER,
+        "password": DB_PASSWORD,
+        "sslmode": sslmode,
+        "connect_timeout": connect_timeout,
+    }
+    if cursor_factory is not None:
+        kwargs["cursor_factory"] = cursor_factory
+    return psycopg2.connect(**kwargs)
 
 
 # ============================================================

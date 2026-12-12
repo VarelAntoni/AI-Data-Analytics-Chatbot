@@ -19,13 +19,9 @@ import psycopg2
 from psycopg2.extras import RealDictCursor, Json
 from dotenv import load_dotenv
 
-load_dotenv()
+from mcp_servers.source_registry import get_pg_connection
 
-DB_HOST = os.getenv("DB_HOST", "127.0.0.1")
-DB_PORT = os.getenv("DB_PORT", "5433")
-DB_NAME = os.getenv("DB_NAME", "analytics_db")
-DB_USER = os.getenv("DB_USER", "postgres")
-DB_PASSWORD = os.getenv("DB_PASSWORD", "postgrespassword")
+load_dotenv()
 
 HISTORY_WINDOW = 6          # jumlah pesan terakhir yang masuk prompt
 ASSISTANT_SNIPPET = 500     # ringkasan jawaban assistant untuk prompt
@@ -35,11 +31,7 @@ _warned = False
 
 
 def _conn():
-    return psycopg2.connect(
-        host=DB_HOST, port=DB_PORT, dbname=DB_NAME,
-        user=DB_USER, password=DB_PASSWORD,
-        cursor_factory=RealDictCursor, connect_timeout=3,
-    )
+    return get_pg_connection(connect_timeout=20, cursor_factory=RealDictCursor)
 
 
 def init_store() -> bool:

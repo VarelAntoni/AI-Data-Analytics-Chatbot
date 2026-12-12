@@ -1,6 +1,7 @@
 # Web Framework & Server
 fastapi>=0.115.8
 uvicorn[standard]>=0.34.0
+gradio>=6.0.0
 pydantic>=2.10.6
 
 # Database & SQL (PostgreSQL)

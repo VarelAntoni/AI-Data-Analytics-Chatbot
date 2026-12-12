@@ -25,8 +25,10 @@ load_dotenv()
 mcp = FastMCP("Knowledge-Server")
 
 # Path folder penyimpanan dokumen & vector database
-KNOWLEDGE_BASE_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "knowledge_base")
-CHROMA_PERSIST_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "chroma_db")
+ROOT_DIR = os.path.dirname(os.path.dirname(__file__))
+KNOWLEDGE_BASE_DIR = os.path.join(ROOT_DIR, "knowledge_base")
+_default_chroma = os.path.join(ROOT_DIR, "chroma_db")
+CHROMA_PERSIST_DIR = _default_chroma if os.access(ROOT_DIR, os.W_OK) else "/tmp/chroma_db"
 
 # Inisialisasi Persistent Client ChromaDB
 chroma_client = chromadb.PersistentClient(path=CHROMA_PERSIST_DIR)

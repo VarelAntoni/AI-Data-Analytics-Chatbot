@@ -14,20 +14,17 @@ Injected Anomaly (Skenario Investigasi Masalah):
 """
 
 import os
+import sys
 import random
 from datetime import datetime, timedelta
-import psycopg2
 from psycopg2.extras import execute_batch
 from dotenv import load_dotenv
 
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from mcp_servers.source_registry import get_pg_connection
+
 # 1. Load konfigurasi dari file .env
 load_dotenv()
-
-DB_HOST = os.getenv("DB_HOST", "localhost")
-DB_PORT = os.getenv("DB_PORT", "5432")
-DB_NAME = os.getenv("DB_NAME", "analytics_db")
-DB_USER = os.getenv("DB_USER", "postgres")
-DB_PASSWORD = os.getenv("DB_PASSWORD", "postgrespassword")
 
 
 # 2. Definisi Master Data Kategori dan Opsi Pembayaran
@@ -153,15 +150,9 @@ def generate_synthetic_transactions(total_records=20000):
 
 
 def main():
-    print("🔌 Menghubungkan ke PostgreSQL di Docker...")
+    print("🔌 Menghubungkan ke PostgreSQL...")
     try:
-        conn = psycopg2.connect(
-            host=DB_HOST,
-            port=DB_PORT,
-            dbname=DB_NAME,
-            user=DB_USER,
-            password=DB_PASSWORD
-        )
+        conn = get_pg_connection(connect_timeout=25, cursor_factory=None)
         conn.autocommit = False
         cursor = conn.cursor()
 

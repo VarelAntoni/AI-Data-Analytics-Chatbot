@@ -22,12 +22,16 @@ from google.genai import types
 load_dotenv()
 
 # Daftar model cepat dan stabil untuk failover otomatis jika ada lonjakan traffic (503)
-CANDIDATE_MODELS = [
-    "gemini-3.8-flash",
-    "gemini-3.1-flash-lite",
-    "gemini-3-flash-preview",
-    "gemini-flash-lite-latest",
-]
+_primary_model = os.getenv("GEMINI_MODEL", "").strip()
+CANDIDATE_MODELS = list(dict.fromkeys([
+    m for m in [
+        _primary_model,
+        "gemini-3.5-flash-lite",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.1-flash-lite",
+    ] if m
+]))
 
 client: Optional[genai.Client] = None
 

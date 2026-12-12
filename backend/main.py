@@ -11,7 +11,7 @@ Deskripsi:
 
 import os
 from typing import Optional, List, Dict, Any
-from fastapi import FastAPI, HTTPException
+from fastapi import APIRouter, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
@@ -28,24 +28,12 @@ from mcp_servers.knowledge_server import collection
 
 load_dotenv()
 
-# Inisialisasi FastAPI App dengan metadata profesional untuk Swagger UI (/docs)
-app = FastAPI(
-    title="AI-Powered Data Analytics Chatbot",
-    description="REST API untuk Analisis Transaksi Terstruktur & Penelusuran Dokumen Operasional (Enterprise Analytics & RAG System)",
-    version="1.0.0"
-)
-
-# Aktifkan CORS agar frontend dapat mengakses API secara aman
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Inisialisasi FastAPI App akan dikonfigurasi di bagian bawah melalui configure_app(app)
 
 
-# === Skema Pydantic untuk Request & Response ===
+router = APIRouter()
+
+
 class ChatRequest(BaseModel):
     message: str
     session_id: Optional[str] = "default_session"
@@ -70,7 +58,7 @@ class ChatResponse(BaseModel):
 
 # === API Endpoints ===
 
-@app.get("/api/health", summary="Health Check Status Sistem")
+@router.get("/api/health", summary="Health Check Status Sistem")
 def health_check():
     """Memeriksa kesiapan SEMUA sumber data (PostgreSQL + file/sheet), ChromaDB, dan Gemini."""
     # 1. Status per sumber data (postgres + CSV/XLSX/JSON/gsheet dari registry)
@@ -109,7 +97,7 @@ def health_check():
     }
 
 
-@app.get("/api/sources", summary="Daftar Sumber Data & Skemanya")
+@router.get("/api/sources", summary="Daftar Sumber Data & Skemanya")
 def sources_endpoint():
     """Daftar semua sumber data terdaftar beserta skema (untuk panel info UI)."""
     return {
@@ -118,13 +106,13 @@ def sources_endpoint():
     }
 
 
-@app.get("/api/history/{session_id}", summary="Riwayat Percakapan per Sesi")
+@router.get("/api/history/{session_id}", summary="Riwayat Percakapan per Sesi")
 def history_endpoint(session_id: str):
     """Mengembalikan riwayat chat sesi untuk restore UI setelah refresh browser."""
     return {"session_id": session_id, "messages": chat_store.get_session_messages(session_id)}
 
 
-@app.get("/api/test-agent", summary="Test Agent Models and Tools")
+@router.get("/api/test-agent", summary="Test Agent Models and Tools")
 def test_agent_endpoint():
     """Menguji pemanggilan model secara langsung untuk mendiagnosis error."""
     from backend.agent import client
@@ -164,7 +152,7 @@ def test_agent_endpoint():
     return results
 
 
-@app.post("/api/chat", summary="Kirim Pesan ke AI Analytics Chatbot")
+@router.post("/api/chat", summary="Kirim Pesan ke AI Analytics Chatbot")
 def chat_endpoint(req: ChatRequest):
     """
     Endpoint utama percakapan.
@@ -196,11 +184,7 @@ def chat_endpoint(req: ChatRequest):
 STATIC_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "static")
 os.makedirs(STATIC_DIR, exist_ok=True)
 
-# Mount folder static untuk file asset jika ada
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
-
-
-@app.get("/", summary="Akses Tampilan Web Chatbot")
+@router.get("/", summary="Akses Tampilan Web Chatbot")
 def serve_index():
     """Menampilkan halaman utama antarmuka chat pengguna."""
     index_path = os.path.join(STATIC_DIR, "index.html")
@@ -211,3 +195,26 @@ def serve_index():
         "documentation": "/docs",
         "health_check": "/api/health"
     }
+
+
+def configure_app(target_app: FastAPI) -> FastAPI:
+    """Pasang middleware CORS, router API, dan static web UI ke FastAPI/gr.Server."""
+    target_app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    target_app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    target_app.include_router(router)
+    return target_app
+
+
+# Inisialisasi FastAPI App untuk uvicorn backend.main:app
+app = FastAPI(
+    title="AI-Powered Data Analytics Chatbot",
+    description="REST API untuk Analisis Transaksi Terstruktur & Penelusuran Dokumen Operasional (Enterprise Analytics & RAG System)",
+    version="1.0.0"
+)
+configure_app(app)
