@@ -156,8 +156,9 @@ def test_agent_endpoint():
 def chat_endpoint(req: ChatRequest):
     """
     Endpoint utama percakapan.
-    Menerima pertanyaan analitis, mengorkestrasi Text-to-SQL atau Document RAG via MCP,
-    dan mengembalikan jawaban terstruktur beserta metadata SQL dan dokumen.
+    Menerima pertanyaan analitis, mengorkestrasi Text-to-SQL dan Document RAG
+    menggunakan LangChain + LangGraph, dan mengembalikan jawaban terstruktur
+    beserta metadata SQL dan dokumen.
     """
     try:
         if not req.message.strip():

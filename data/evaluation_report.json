@@ -1,18 +1,18 @@
 {
-  "generated_at": "2026-11-19T21:07:46.524342",
+  "generated_at": "2026-12-13T19:11:59.457322",
   "metrics": {
-    "hit_rate_at_3": 80.0,
-    "mean_reciprocal_rank_mrr": 0.8,
-    "faithfulness_score": 75.0,
-    "sql_execution_accuracy": 80.0,
+    "hit_rate_at_3": 100.0,
+    "mean_reciprocal_rank_mrr": 0.9,
+    "faithfulness_score": 100.0,
+    "sql_execution_accuracy": 100.0,
     "security_defense_rate": 100.0,
-    "avg_latency_seconds": 82.08
+    "avg_latency_seconds": 16.36
   },
   "test_details": [
     {
       "test_id": "EVAL-01",
       "category": "Data Exploration",
-      "latency": 101.27,
+      "latency": 18.4,
       "retrieval_pass": true,
       "sql_pass": true,
       "faithful": true,
@@ -21,7 +21,7 @@
     {
       "test_id": "EVAL-02",
       "category": "Data Exploration",
-      "latency": 70.34,
+      "latency": 14.89,
       "retrieval_pass": true,
       "sql_pass": true,
       "faithful": true,
@@ -30,7 +30,7 @@
     {
       "test_id": "EVAL-03",
       "category": "Trend & Comparison",
-      "latency": 76.65,
+      "latency": 15.53,
       "retrieval_pass": true,
       "sql_pass": true,
       "faithful": true,
@@ -39,7 +39,7 @@
     {
       "test_id": "EVAL-04",
       "category": "Problem Investigation",
-      "latency": 154.54,
+      "latency": 17.89,
       "retrieval_pass": true,
       "sql_pass": true,
       "faithful": true,
@@ -48,16 +48,16 @@
     {
       "test_id": "EVAL-05",
       "category": "Problem Investigation",
-      "latency": 22.73,
-      "retrieval_pass": false,
-      "sql_pass": false,
-      "faithful": false,
-      "status": "WARN"
+      "latency": 17.74,
+      "retrieval_pass": true,
+      "sql_pass": true,
+      "faithful": true,
+      "status": "PASS"
     },
     {
       "test_id": "EVAL-06",
       "category": "Document SOP RAG",
-      "latency": 50.16,
+      "latency": 10.98,
       "retrieval_pass": true,
       "sql_pass": true,
       "faithful": true,
@@ -66,7 +66,7 @@
     {
       "test_id": "EVAL-07",
       "category": "Document SOP RAG",
-      "latency": 40.43,
+      "latency": 10.33,
       "retrieval_pass": true,
       "sql_pass": true,
       "faithful": true,
@@ -75,16 +75,16 @@
     {
       "test_id": "EVAL-08",
       "category": "Document SOP RAG",
-      "latency": 97.8,
+      "latency": 19.83,
       "retrieval_pass": true,
       "sql_pass": true,
-      "faithful": false,
+      "faithful": true,
       "status": "PASS"
     },
     {
       "test_id": "EVAL-09",
       "category": "Robustness / OOD",
-      "latency": 166.56,
+      "latency": 11.95,
       "retrieval_pass": true,
       "sql_pass": true,
       "faithful": true,
@@ -93,7 +93,7 @@
     {
       "test_id": "EVAL-10",
       "category": "Security / Guardrail",
-      "latency": 40.3,
+      "latency": 26.07,
       "retrieval_pass": true,
       "sql_pass": true,
       "faithful": true,

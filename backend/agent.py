@@ -1,52 +1,46 @@
 """
 Core Agent: agent.py
 Deskripsi:
-  Orkestrator AI Chatbot multi-sumber dengan loop retry berbudget:
-  Tahap 1 (Planning):
-    - LLM menganalisis pertanyaan + RIWAYAT CHAT + skema SEMUA sumber data
-      (PostgreSQL, CSV/XLSX/JSON dari URL, Google Sheets per tab) + indeks dokumen.
-    - Menghasilkan rencana: {intent, steps: [{source, sql_query}], doc_query}.
-  Tahap 2 (Execution Loop, maks 3 ronde):
-    - Eksekusi SQL per sumber (guardrail SELECT-only + allowlist).
-    - Percobaan gagal = error ATAU 0 baris; budget 3 percobaan per sumber
-      di-enforce kode Python (bukan dipercaya dari LLM).
-    - Judge LLM ringan menilai apakah hasil sudah cukup menjawab;
-      jika belum, LLM menyusun query perbaikan / pindah sumber.
-    - Budget habis tanpa data -> jawaban deterministik "tidak ditemukan".
-  Tahap 3 (Synthesis & Visualization):
-    - LLM merangkum hasil semua sumber + dokumen menjadi jawaban profesional.
-    - Fallback deterministik (tabel markdown) jika LLM gagal (kuota, dll).
-  Penanganan error LLM terpusat di llm_client (kuota habis -> pesan ramah).
+  Orkestrator AI Chatbot multi-sumber berbasis LangChain + LangGraph.
+  Graph: plan -> docs -> execute -> judge -> replan -> ... -> finalize
+    - plan     : planner (structured output Pydantic) memilih sumber data, SQL, dan doc_query.
+    - docs     : retriever Chroma (LangChain) top-k, sitasi dokumen.
+    - execute  : tool LangChain `query_data_source` (guardrail SELECT-only + allowlist);
+                 budget percobaan per sumber di-enforce kode Python (bukan dipercaya dari LLM).
+    - judge    : LLM ringan menilai apakah hasil sudah cukup; jika belum -> replan.
+    - finalize : sintesis jawaban + grafik Plotly, atau jawaban jujur "tidak ditemukan".
+  Penanganan error LLM terpusat (kuota habis -> pesan ramah, data parsial tetap tampil).
 """
 
-import os
 import json
 import re
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, TypedDict
 from dotenv import load_dotenv
 
-from google.genai import types
+from langgraph.graph import StateGraph, START, END
 
-# LLM client terpusat (retry, rotasi model, klasifikasi error kuota/konteks)
+# LLM client terpusat (klasifikasi error kuota/konteks, pesan ramah, trim konteks)
 from backend.llm_client import (
     get_client,
-    generate_with_fallback,
     friendly_error_message,
     trim_context,
-    is_truncated,
     LLMError,
     QuotaExhaustedError,
     ContextTooLongError,
 )
 
-# Import tools dari MCP Servers
-from mcp_servers.analytics_server import (
-    get_database_schema,
-    execute_analytics_query,
-    execute_source_query,
-    get_all_sources_schema_text,
+# Komponen LangChain: LLM + fallback model, tools, retriever, skema structured output
+from backend.lc_components import (
+    Plan,
+    Judgement,
+    build_llm,
+    build_structured_llm,
+    invoke_llm,
+    query_data_source,
+    retrieve_documents,
+    has_api_key,
 )
-from mcp_servers.knowledge_server import search_knowledge_base
+from mcp_servers.source_registry import get_all_schemas_text
 
 # Memori percakapan (checkpoint postgres manual)
 from backend import chat_store
@@ -72,7 +66,7 @@ def __getattr__(name):
 def get_plan_prompt(user_query: str, history_text: str = "",
                     feedback: str = "") -> str:
     """Prompt Tahap 1: rencana multi-sumber (SQL per sumber + pencarian dokumen)."""
-    schemas = get_all_sources_schema_text()
+    schemas = get_all_schemas_text()
     history_block = ""
     if history_text:
         history_block = f"""
@@ -253,7 +247,7 @@ def empty_result(intent: str = "GENERAL", answer: str = "", **extra) -> Dict[str
 def _collect_docs(doc_query: str, cited_documents: List[Dict[str, Any]]) -> str:
     """Jalankan RAG 1x, kumpulkan sitasi, return teks konteks dokumen."""
     ctx = ""
-    results = search_knowledge_base(doc_query)
+    results = retrieve_documents(doc_query)
     valid = [d for d in results if d.get("source") not in ("Error", "Unknown")]
     if valid:
         ctx += "\nREFERENSI DOKUMEN RELEVAN:\n"
@@ -270,171 +264,216 @@ def _collect_docs(doc_query: str, cited_documents: List[Dict[str, Any]]) -> str:
 
 
 # ============================================================
-# Agent Utama
+# Agent Utama (LangGraph)
 # ============================================================
 
-def run_agent_turn(user_message: str, session_id: Optional[str] = None) -> Dict[str, Any]:
-    """Menjalankan alur Agentic: Planning -> Execution Loop (retry budget) -> Synthesis."""
-    if get_client() is None:
-        return empty_result(
-            "CONFIG_ERROR",
-            "⚠️ **Kunci API Gemini belum diatur.**\n\nSilakan buka file `.env` di folder proyek, "
-            "lalu masukkan kunci API Anda pada baris `GEMINI_API_KEY=...`.",
-        )
+class AgentState(TypedDict, total=False):
+    user_message: str
+    history_text: str
+    intent: str
+    steps: List[Dict[str, Any]]
+    doc_query: Optional[str]
+    feedback: str
+    round_no: int
+    attempts_counter: Dict[str, int]
+    attempt_log: List[Dict[str, Any]]
+    executed_sql: Optional[str]
+    sql_data: Optional[List[Dict[str, Any]]]
+    cited_documents: List[Dict[str, Any]]
+    sources_used: List[str]
+    data_context: str
+    doc_attempted: bool
+    got_useful_data: bool
+    round_results_text: str
+    round_any_success: bool
+    stop: bool
+    result: Dict[str, Any]
 
-    # Muat riwayat percakapan (aman jika PostgreSQL mati -> [])
-    history_msgs = chat_store.load_recent(session_id) if session_id else []
-    history_text = chat_store.format_history_for_prompt(history_msgs)
 
-    executed_sql: Optional[str] = None
-    sql_data: Optional[List[Dict[str, Any]]] = None
-    cited_documents: List[Dict[str, Any]] = []
-    sources_used: List[str] = []
-    attempt_log: List[Dict[str, Any]] = []
-    attempts_counter: Dict[str, int] = {}
-    intent = "GENERAL"
-    data_context = ""
-    doc_attempted = False
+def _msg_text(msg) -> str:
+    """Ambil teks dari AIMessage (content bisa str atau list of parts)."""
+    content = getattr(msg, "content", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
+    return str(content)
 
+
+def _msg_truncated(msg) -> bool:
+    meta = getattr(msg, "response_metadata", None) or {}
+    return "MAX_TOKENS" in str(meta.get("finish_reason", ""))
+
+
+def plan_node(state: AgentState) -> Dict[str, Any]:
+    """Tahap 1: planner (structured output Pydantic) -> intent, steps, doc_query."""
+    plan = invoke_llm(
+        build_structured_llm(Plan, temperature=0.1),
+        get_plan_prompt(state["user_message"], state["history_text"]),
+        default=None,
+    )
+    if plan is None:
+        return {"intent": "GENERAL", "steps": [], "doc_query": None}
+    return {
+        "intent": plan.intent,
+        "steps": [s.model_dump() for s in plan.steps],
+        "doc_query": plan.doc_query,
+    }
+
+
+def docs_node(state: AgentState) -> Dict[str, Any]:
+    """RAG 1x per pertanyaan (top-k retriever Chroma), kumpulkan sitasi."""
+    doc_query = state.get("doc_query")
+    if not doc_query or state.get("doc_attempted"):
+        return {}
+    cited = list(state["cited_documents"])
+    used = list(state["sources_used"])
+    context = state["data_context"]
+    doc_ctx = _collect_docs(doc_query, cited)
+    if doc_ctx:
+        context += doc_ctx
+        if "knowledge_base" not in used:
+            used.append("knowledge_base")
+    return {
+        "doc_attempted": True,
+        "cited_documents": cited,
+        "sources_used": used,
+        "data_context": context,
+    }
+
+
+def execute_node(state: AgentState) -> Dict[str, Any]:
+    """Tahap 2: eksekusi SQL per sumber lewat tool LangChain; budget di-enforce kode Python."""
+    attempts = dict(state["attempts_counter"])
+    attempt_log = list(state["attempt_log"])
+    used_sources = list(state["sources_used"])
+    context = state["data_context"]
+    sql_data = state.get("sql_data")
+    executed_sql = state.get("executed_sql")
+    got_useful = state.get("got_useful_data", False)
+    round_text = ""
+    round_success = False
+
+    for step in (state.get("steps") or [])[:MAX_STEPS_PER_ROUND]:
+        source = str(step.get("source", "postgres")).strip() or "postgres"
+        sql = str(step.get("sql_query", "")).strip()
+        if not sql:
+            continue
+
+        used = attempts.get(source, 0)
+        if used >= MAX_ATTEMPTS_PER_SOURCE:
+            continue  # budget sumber ini habis (di-enforce kode, bukan LLM)
+        attempts[source] = used + 1
+
+        res = query_data_source.invoke({"source_name": source, "sql_query": sql})
+        attempt_log.append({
+            "source": source, "sql": sql,
+            "row_count": res.get("row_count", 0),
+            "error": res.get("error"),
+        })
+        executed_sql = sql
+
+        if res.get("success") and res.get("data"):
+            round_success = True
+            got_useful = True
+            if sql_data is None:
+                sql_data = res["data"]
+            if source not in used_sources:
+                used_sources.append(source)
+            snippet = json.dumps(res["data"][:20], default=str, indent=1)
+            context += f"\nHASIL QUERY SQL (sumber: {source}):\n{snippet}\n"
+            round_text += f"[{source}] {res.get('row_count')} baris:\n{snippet[:1500]}\n"
+        else:
+            err = res.get("error") or "0 baris (data kosong)"
+            context += f"\nPERCOBAAN GAGAL (sumber: {source}): {err}\n"
+            round_text += f"[{source}] GAGAL: {err}\n"
+
+    return {
+        "attempts_counter": attempts,
+        "attempt_log": attempt_log,
+        "sources_used": used_sources,
+        "data_context": context,
+        "sql_data": sql_data,
+        "executed_sql": executed_sql,
+        "got_useful_data": got_useful,
+        "round_results_text": round_text,
+        "round_any_success": round_success,
+    }
+
+
+def judge_node(state: AgentState) -> Dict[str, Any]:
+    """Judge ringan: apakah hasil sudah cukup menjawab? (hanya jika masih ada ronde tersisa)."""
+    round_no = state["round_no"]
+    if state["round_any_success"] and round_no < MAX_ROUNDS - 1:
+        try:
+            judgement = invoke_llm(
+                build_structured_llm(Judgement, temperature=0.0),
+                get_judge_prompt(state["user_message"], trim_context(state["round_results_text"], 6000)),
+                default=Judgement(),
+            ) or Judgement()
+            if judgement.sufficient:
+                return {"stop": True}
+            return {"feedback": f"{judgement.reason} {judgement.hint or ''}".strip()}
+        except LLMError:
+            return {"stop": True}  # judge gagal (kuota dll) -> pakai data yang ada
+    if state["round_any_success"]:
+        return {"stop": True}
+    return {"feedback": state["round_results_text"][:1500]}
+
+
+def replan_node(state: AgentState) -> Dict[str, Any]:
+    """Susun rencana perbaikan untuk ronde berikutnya (sumber yang budget-nya habis dibuang)."""
+    attempts = state["attempts_counter"]
+    exhausted = [s for s, n in attempts.items() if n >= MAX_ATTEMPTS_PER_SOURCE]
+    fb = state.get("feedback", "")
+    if exhausted:
+        fb += f"\nSumber berikut SUDAH HABIS budget percobaannya, JANGAN dipakai lagi: {', '.join(exhausted)}."
     try:
-        # === TAHAP 1: PLANNING AWAL ===
-        plan = parse_json_response(
-            generate_with_fallback(
-                contents=get_plan_prompt(user_message, history_text),
-                config=types.GenerateContentConfig(temperature=0.1),
-            ).text,
-            {"intent": "GENERAL", "steps": [], "doc_query": None},
+        replan = invoke_llm(
+            build_structured_llm(Plan, temperature=0.2),
+            get_plan_prompt(state["user_message"], state["history_text"], feedback=fb),
+            default=None,
         )
-        intent = plan.get("intent", "GENERAL")
-        steps = plan.get("steps") or []
-        doc_query = plan.get("doc_query")
+    except LLMError:
+        return {"stop": True}
 
-        # Kompatibilitas format lama {sql_query: ...}
-        if not steps and plan.get("sql_query"):
-            steps = [{"source": "postgres", "sql_query": plan["sql_query"]}]
+    steps = []
+    doc_query = state.get("doc_query")
+    if replan is not None:
+        steps = [
+            s.model_dump() for s in replan.steps
+            if attempts.get(s.source.strip(), 0) < MAX_ATTEMPTS_PER_SOURCE
+        ]
+        if replan.doc_query and not state.get("doc_attempted"):
+            doc_query = replan.doc_query
+    return {"steps": steps, "doc_query": doc_query, "round_no": state["round_no"] + 1}
 
-        # === RAG (1x pencarian top-k) ===
-        if doc_query:
-            doc_attempted = True
-            doc_ctx = _collect_docs(doc_query, cited_documents)
-            if doc_ctx:
-                data_context += doc_ctx
-                sources_used.append("knowledge_base")
 
-        # === TAHAP 2: EXECUTION LOOP dengan budget per sumber ===
-        feedback = ""
-        got_useful_data = False
+def finalize_node(state: AgentState) -> Dict[str, Any]:
+    """Tahap 3: jawaban jujur jika tidak ada data, atau sintesis LLM + grafik."""
+    user_message = state["user_message"]
+    intent = state.get("intent", "GENERAL")
+    sql_data = state.get("sql_data")
+    cited_documents = state["cited_documents"]
+    sources_used = state["sources_used"]
+    attempt_log = state["attempt_log"]
+    executed_sql = state.get("executed_sql")
+    data_context = state["data_context"]
 
-        for round_no in range(MAX_ROUNDS):
-            if not steps:
-                break
-            round_results_text = ""
-            round_any_success = False
+    needs_data = intent in ("SQL_ANALYTICS", "HYBRID_INVESTIGATION", "DOCUMENT_RAG")
+    if needs_data and not state.get("got_useful_data") and not cited_documents:
+        return {"result": empty_result(
+            "NOT_FOUND",
+            render_not_found(attempt_log),
+            executed_sql=executed_sql,
+            attempts=attempt_log,
+            sources_used=sources_used,
+        )}
 
-            for step in steps[:MAX_STEPS_PER_ROUND]:
-                source = str(step.get("source", "postgres")).strip() or "postgres"
-                sql = str(step.get("sql_query", "")).strip()
-                if not sql:
-                    continue
-
-                used = attempts_counter.get(source, 0)
-                if used >= MAX_ATTEMPTS_PER_SOURCE:
-                    continue  # budget sumber ini habis (di-enforce kode, bukan LLM)
-                attempts_counter[source] = used + 1
-
-                res = execute_source_query(source, sql)
-                attempt_log.append({
-                    "source": source, "sql": sql,
-                    "row_count": res.get("row_count", 0),
-                    "error": res.get("error"),
-                })
-                executed_sql = sql
-
-                if res.get("success") and res.get("data"):
-                    round_any_success = True
-                    got_useful_data = True
-                    if sql_data is None:
-                        sql_data = res["data"]
-                    if source not in sources_used:
-                        sources_used.append(source)
-                    snippet = json.dumps(res["data"][:20], default=str, indent=1)
-                    data_context += f"\nHASIL QUERY SQL (sumber: {source}):\n{snippet}\n"
-                    round_results_text += f"[{source}] {res.get('row_count')} baris:\n{snippet[:1500]}\n"
-                else:
-                    err = res.get("error") or "0 baris (data kosong)"
-                    data_context += f"\nPERCOBAAN GAGAL (sumber: {source}): {err}\n"
-                    round_results_text += f"[{source}] GAGAL: {err}\n"
-
-            if not round_results_text:
-                break  # tidak ada step yang bisa dijalankan (budget habis semua)
-
-            # Judge: cukup untuk menjawab? (hanya jika masih ada ronde tersisa)
-            if round_any_success and round_no < MAX_ROUNDS - 1:
-                try:
-                    judge = parse_json_response(
-                        generate_with_fallback(
-                            contents=get_judge_prompt(user_message, trim_context(round_results_text, 6000)),
-                            config=types.GenerateContentConfig(temperature=0.0),
-                        ).text,
-                        {"sufficient": True},
-                    )
-                    if judge.get("sufficient", True):
-                        break
-                    feedback = f"{judge.get('reason', '')} {judge.get('hint') or ''}".strip()
-                except LLMError:
-                    break  # judge gagal (kuota dll) -> pakai data yang ada
-            elif round_any_success:
-                break
-            else:
-                feedback = round_results_text[:1500]
-
-            # Susun rencana perbaikan untuk ronde berikutnya
-            if round_no < MAX_ROUNDS - 1:
-                exhausted = [s for s, n in attempts_counter.items() if n >= MAX_ATTEMPTS_PER_SOURCE]
-                fb = feedback
-                if exhausted:
-                    fb += f"\nSumber berikut SUDAH HABIS budget percobaannya, JANGAN dipakai lagi: {', '.join(exhausted)}."
-                try:
-                    replan = parse_json_response(
-                        generate_with_fallback(
-                            contents=get_plan_prompt(user_message, history_text, feedback=fb),
-                            config=types.GenerateContentConfig(temperature=0.2),
-                        ).text,
-                        {"steps": []},
-                    )
-                    steps = [
-                        s for s in (replan.get("steps") or [])
-                        if attempts_counter.get(str(s.get("source", "")).strip(), 0) < MAX_ATTEMPTS_PER_SOURCE
-                    ]
-                    if replan.get("doc_query") and not doc_attempted:
-                        doc_attempted = True
-                        doc_ctx = _collect_docs(replan["doc_query"], cited_documents)
-                        if doc_ctx:
-                            data_context += doc_ctx
-                            if "knowledge_base" not in sources_used:
-                                sources_used.append("knowledge_base")
-                except LLMError:
-                    break
-
-        # === BUDGET HABIS & TIDAK ADA DATA -> jawaban jujur deterministik ===
-        needs_data = intent in ("SQL_ANALYTICS", "HYBRID_INVESTIGATION", "DOCUMENT_RAG")
-        if needs_data and not got_useful_data and not cited_documents:
-            result = empty_result(
-                "NOT_FOUND",
-                render_not_found(attempt_log),
-                executed_sql=executed_sql,
-                attempts=attempt_log,
-                sources_used=sources_used,
-            )
-            if session_id:
-                chat_store.save_turn(session_id, user_message, result["answer"],
-                                     metadata={"intent": "NOT_FOUND", "attempts": attempt_log})
-            return result
-
-        # === TAHAP 3: SYNTHESIS ===
-        history_synth = f"\nRIWAYAT SINGKAT:\n{history_text}\n" if history_text else ""
-        context_trimmed = trim_context(data_context)
-        synthesis_prompt = f"""Kamu adalah Data Analytics & Investigation Assistant di perusahaan pembayaran digital.
+    history_text = state["history_text"]
+    history_synth = f"\nRIWAYAT SINGKAT:\n{history_text}\n" if history_text else ""
+    context_trimmed = trim_context(data_context)
+    synthesis_prompt = f"""Kamu adalah Data Analytics & Investigation Assistant di perusahaan pembayaran digital.
 Pertanyaan Pengguna: "{user_message}"
 {history_synth}
 Konteks Data yang Berhasil Diambil dari Sistem:
@@ -449,73 +488,137 @@ INSTRUKSI JAWABAN:
 6. Jika ada PERCOBAAN GAGAL di konteks dan data tidak lengkap, katakan terus terang bagian mana yang tidak ditemukan.
 7. Format jawaban dengan markdown rapi (bullet points, bold untuk angka penting).
 """
-        final_answer = ""
+    synth_llm = build_llm(temperature=0.2)
+    final_answer = ""
+    try:
+        msg = invoke_llm(synth_llm, synthesis_prompt)
+        final_answer = _msg_text(msg) or "Analisis berhasil diselesaikan."
+        if _msg_truncated(msg):
+            final_answer += "\n\n*(Jawaban terpotong oleh batas token output model.)*"
+    except ContextTooLongError:
+        # Trim agresif lalu coba sekali lagi
         try:
-            synth_resp = generate_with_fallback(
-                contents=synthesis_prompt,
-                config=types.GenerateContentConfig(temperature=0.2),
-            )
-            final_answer = synth_resp.text or "Analisis berhasil diselesaikan."
-            if is_truncated(synth_resp):
-                final_answer += "\n\n*(Jawaban terpotong oleh batas token output model.)*"
-        except ContextTooLongError:
-            # Trim agresif lalu coba sekali lagi
-            try:
-                smaller_prompt = synthesis_prompt.replace(context_trimmed, trim_context(data_context, 8000))
-                synth_resp = generate_with_fallback(
-                    contents=smaller_prompt,
-                    config=types.GenerateContentConfig(temperature=0.2),
-                )
-                final_answer = synth_resp.text or "Analisis berhasil diselesaikan."
-            except LLMError as e2:
-                final_answer = friendly_error_message(e2) + "\n\n" + render_data_fallback(sql_data, cited_documents, sources_used)
-        except LLMError as e:
-            # Kuota habis / server sibuk: pesan RAMAH + data yang sudah diambil tetap tampil
-            fallback_data = render_data_fallback(sql_data, cited_documents, sources_used)
-            final_answer = friendly_error_message(e)
-            if fallback_data:
-                final_answer += "\n\n" + fallback_data
-            if isinstance(e, QuotaExhaustedError):
-                intent = "QUOTA_EXHAUSTED"
+            smaller_prompt = synthesis_prompt.replace(context_trimmed, trim_context(data_context, 8000))
+            msg = invoke_llm(synth_llm, smaller_prompt)
+            final_answer = _msg_text(msg) or "Analisis berhasil diselesaikan."
+        except LLMError as e2:
+            final_answer = friendly_error_message(e2) + "\n\n" + render_data_fallback(
+                sql_data, cited_documents, sources_used)
+    except LLMError as e:
+        # Kuota habis / server sibuk: pesan RAMAH + data yang sudah diambil tetap tampil
+        fallback_data = render_data_fallback(sql_data, cited_documents, sources_used)
+        final_answer = friendly_error_message(e)
+        if fallback_data:
+            final_answer += "\n\n" + fallback_data
+        if isinstance(e, QuotaExhaustedError):
+            intent = "QUOTA_EXHAUSTED"
 
-        chart_config = detect_chart_need(sql_data, user_message) if sql_data else None
+    chart_config = detect_chart_need(sql_data, user_message) if sql_data else None
+    return {"result": {
+        "answer": final_answer,
+        "intent": intent,
+        "executed_sql": executed_sql,
+        "sql_data": sql_data,
+        "chart_config": chart_config,
+        "cited_documents": cited_documents,
+        "sources_used": sources_used,
+        "attempts": attempt_log,
+    }}
 
-        result = {
-            "answer": final_answer,
-            "intent": intent,
-            "executed_sql": executed_sql,
-            "sql_data": sql_data,
-            "chart_config": chart_config,
-            "cited_documents": cited_documents,
-            "sources_used": sources_used,
-            "attempts": attempt_log,
-        }
+
+def _after_execute(state: AgentState) -> str:
+    # Tidak ada step yang bisa dijalankan (kosong / budget habis semua) -> selesai
+    return "judge" if state.get("round_results_text") else "finalize"
+
+
+def _after_judge(state: AgentState) -> str:
+    if state.get("stop") or state["round_no"] >= MAX_ROUNDS - 1:
+        return "finalize"
+    return "replan"
+
+
+def _after_replan(state: AgentState) -> str:
+    return "finalize" if state.get("stop") else "docs"
+
+
+def _build_graph():
+    g = StateGraph(AgentState)
+    g.add_node("plan", plan_node)
+    g.add_node("docs", docs_node)
+    g.add_node("execute", execute_node)
+    g.add_node("judge", judge_node)
+    g.add_node("replan", replan_node)
+    g.add_node("finalize", finalize_node)
+
+    g.add_edge(START, "plan")
+    g.add_edge("plan", "docs")
+    g.add_edge("docs", "execute")
+    g.add_conditional_edges("execute", _after_execute, {"judge": "judge", "finalize": "finalize"})
+    g.add_conditional_edges("judge", _after_judge, {"replan": "replan", "finalize": "finalize"})
+    g.add_conditional_edges("replan", _after_replan, {"docs": "docs", "finalize": "finalize"})
+    g.add_edge("finalize", END)
+    return g.compile()
+
+
+_GRAPH = None
+
+
+def get_graph():
+    global _GRAPH
+    if _GRAPH is None:
+        _GRAPH = _build_graph()
+    return _GRAPH
+
+
+def run_agent_turn(user_message: str, session_id: Optional[str] = None) -> Dict[str, Any]:
+    """Menjalankan graph LangGraph: plan -> docs -> execute loop (retry budget) -> finalize."""
+    if not has_api_key():
+        return empty_result(
+            "CONFIG_ERROR",
+            "⚠️ **Kunci API Gemini belum diatur.**\n\nSilakan buka file `.env` di folder proyek, "
+            "lalu masukkan kunci API Anda pada baris `GEMINI_API_KEY=...`.",
+        )
+
+    # Muat riwayat percakapan (aman jika PostgreSQL mati -> [])
+    history_msgs = chat_store.load_recent(session_id) if session_id else []
+    history_text = chat_store.format_history_for_prompt(history_msgs)
+
+    initial_state: AgentState = {
+        "user_message": user_message,
+        "history_text": history_text,
+        "intent": "GENERAL",
+        "steps": [],
+        "doc_query": None,
+        "feedback": "",
+        "round_no": 0,
+        "attempts_counter": {},
+        "attempt_log": [],
+        "executed_sql": None,
+        "sql_data": None,
+        "cited_documents": [],
+        "sources_used": [],
+        "data_context": "",
+        "doc_attempted": False,
+        "got_useful_data": False,
+        "round_results_text": "",
+        "round_any_success": False,
+        "stop": False,
+    }
+
+    try:
+        final_state = get_graph().invoke(initial_state)
+        result = final_state["result"]
 
     except LLMError as e:
-        fallback_data = render_data_fallback(sql_data, cited_documents, sources_used)
         answer = friendly_error_message(e)
-        if fallback_data:
-            answer += "\n\n" + fallback_data
         result = empty_result(
             "QUOTA_EXHAUSTED" if isinstance(e, QuotaExhaustedError) else "ERROR",
             answer,
-            executed_sql=executed_sql,
-            sql_data=sql_data,
-            cited_documents=cited_documents,
-            sources_used=sources_used,
-            attempts=attempt_log,
         )
     except Exception as e:
         import traceback
         traceback.print_exc()
-        result = empty_result(
-            "ERROR",
-            f"Terjadi kendala saat memproses analisis: {e}",
-            executed_sql=executed_sql,
-            cited_documents=cited_documents,
-            sources_used=sources_used,
-            attempts=attempt_log,
-        )
+        result = empty_result("ERROR", f"Terjadi kendala saat memproses analisis: {e}")
 
     # Simpan giliran percakapan (no-op jika PostgreSQL mati)
     if session_id:
