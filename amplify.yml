@@ -6,10 +6,10 @@ frontend:
         - echo "No npm dependencies required"
     build:
       commands:
-        - mkdir -p amplify_dist
-        - cp -r static amplify_dist/static
-        - cp static/index.html amplify_dist/index.html
+        - mkdir -p dist
+        - cp -r static dist/static
+        - cp static/index.html dist/index.html
   artifacts:
-    baseDirectory: amplify_dist
+    baseDirectory: dist
     files:
       - '**/*'

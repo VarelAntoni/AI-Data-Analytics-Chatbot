@@ -3,6 +3,6 @@
   "private": true,
   "version": "1.0.0",
   "scripts": {
-    "build": "mkdir -p amplify_dist && cp -r static amplify_dist/static && cp static/index.html amplify_dist/index.html"
+    "build": "mkdir -p dist && cp -r static dist/static && cp static/index.html dist/index.html"
   }
 }
