@@ -144,6 +144,13 @@
             }
         }
 
+        // === Base URL backend: kosong saat diakses di HF Spaces / localhost, mengarah ke HF Space saat di AWS Amplify ===
+        const API_BASE = (
+            window.location.hostname.endsWith('.hf.space') ||
+            window.location.hostname === 'localhost' ||
+            window.location.hostname === '127.0.0.1'
+        ) ? '' : 'https://varelantoni-analytics-chatbot.hf.space';
+
         // === Lazy-load Plotly basic (self-host) hanya saat chart pertama dibutuhkan ===
         let plotlyLoadPromise = null;
         function ensurePlotly() {
@@ -177,7 +184,7 @@
         // === Restore riwayat saat halaman dimuat / refresh ===
         async function restoreHistory() {
             try {
-                const res = await fetch('/api/history/' + encodeURIComponent(sessionId));
+                const res = await fetch(`${API_BASE}/api/history/` + encodeURIComponent(sessionId));
                 const data = await res.json();
                 (data.messages || []).forEach(m => {
                     if (m.role === 'user') {
@@ -204,7 +211,7 @@
         // Cek Health Check saat halaman pertama kali dimuat
         async function checkHealth() {
             try {
-                const res = await fetch('/api/health');
+                const res = await fetch(`${API_BASE}/api/health`);
                 const data = await res.json();
                 
                 // Update indikator DB
@@ -253,7 +260,7 @@
             const loadingBubbleId = appendLoadingBubble();
 
             try {
-                const response = await fetch('/api/chat', {
+                const response = await fetch(`${API_BASE}/api/chat`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ message: message, session_id: sessionId })
