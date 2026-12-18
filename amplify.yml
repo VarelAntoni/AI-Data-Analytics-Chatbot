@@ -1,6 +1,9 @@
 version: 1
 frontend:
   phases:
+    preBuild:
+      commands:
+        - echo "No npm dependencies required"
     build:
       commands:
         - mkdir -p amplify_dist
